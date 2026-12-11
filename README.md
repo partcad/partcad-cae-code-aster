@@ -40,11 +40,82 @@ simulation measured is in newtons, so write the unit: `[0, -2.7, -155.2]` would 
 (`9.81 m/s^2`). The part's own weight is its mass, `density` times its volume, under that acceleration, in
 place of the 9.81 m/s² along -Z that `self_weight` applies otherwise; it is never a `load`.
 
-The model is `<part>.<analysis>.glb`, coloured by von Mises stress, by the first mode's displacement, or by
-temperature. A measurement line goes to the log, and **findings** fail `pc qual test`: a stress past the
-yield strength (or past it divided by `safety_factor`), a displacement past `max_displacement`, a first
+The model is `<part>.<analysis>.glb`, coloured by von Mises stress, by the first (lowest) mode's displacement,
+or by temperature. A one-line summary of the run goes to the log as a note, at INFO -- a run that went fine asks
+nothing of its reader -- and **findings** fail `pc qual test` of a part that states no `validation:`: a stress
+past the yield strength (or past it divided by `safety_factor`), a displacement past `max_displacement`, a first
 natural frequency under `min_frequency`, a temperature past `max_temperature`, and any condition whose port
 covers no surface.
+
+### What `fea` measures
+
+Each analysis also answers with **measurements**: the numbers it arrived at, under the names PartCAD gives them
+and in PartCAD's units, so that a part can state its own limits beside its conditions instead of leaving them to
+this package's thresholds.
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `peak_von_mises` | MPa | the highest von Mises stress anywhere in the part |
+| `peak_displacement` | mm | the furthest any point of the part moves |
+| `reaction` | N | the magnitude of the force the fixtures hold the part with |
+
+```yaml
+    fea:
+      loaded:
+        fix: [m3-screw]
+        load: {hook: 5 kg}
+        validation: peak_von_mises <= 120 and peak_displacement <= 0.5 and reaction >= 45
+```
+
+The study works in SI, so the stress is converted from Pa and the displacement from m. `reaction` is Code_Aster's
+own nodal reaction (`REAC_NODA`, which `CALC_CHAMP` computes beside the stresses), summed over the nodes of
+every fixed port, each node once. By equilibrium it balances what the part carries -- its loads, and its weight
+unless it is weightless -- so a lower bound on it is how a validation proves the load landed on the part rather
+than on nothing.
+
+### What `dynamic` measures
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `first_frequency` | Hz | the lowest natural frequency of the part, held as it is |
+| `frequencies` | Hz | the natural frequencies found, lowest first: as many as `modes` asks for |
+
+```yaml
+    dynamic:
+      bolted-down:
+        fix: [m3-screw]
+        validation: first_frequency >= 150
+```
+
+`CALC_MODES` stores the modes it finds in ascending order of frequency; they are sorted all the same, and the
+model is coloured by the shape of the lowest mode, found by its frequency rather than by where it was stored.
+
+### What `thermal` measures
+
+| Name | Unit | What it is |
+| --- | --- | --- |
+| `peak_temperature` | C | the highest temperature anywhere in the part |
+| `min_temperature` | C | the lowest temperature anywhere in the part |
+
+```yaml
+    thermal:
+      in-use:
+        temperature: {heatsink: 40 C}
+        heat: {chip: 5 W}
+        validation: peak_temperature <= 85
+```
+
+Degrees Celsius, as Code_Aster answers: a linear steady study answers in the scale its temperatures are given
+in, and every one it is given -- a held face's, which PartCAD converts to Celsius however the part wrote it, and
+`ambient_temperature` -- is in Celsius. Nothing is converted.
+
+### Validations and this package's thresholds
+
+A part that states a `validation:` is judged by it in place of the thresholds above: each finding they make
+names the parameter that decided it, as `limit` (`yield_strength`, `safety_factor`, `max_displacement`,
+`min_frequency`, `max_temperature`), and PartCAD does not fail a validated part over one. A finding that names
+none -- a condition whose port covers no surface of the part -- says the study was not the one the part asked
+for, and fails it all the same. Measurements are reported whether or not there are findings.
 
 ### The pipeline
 
@@ -97,9 +168,13 @@ refuses to build if they disagree, and publishes `<tag>-amd64` on a push to `mai
 pytest
 ```
 
-beside an installed `partcad`. The command files, the join between Code_Aster's nodes and gmsh's, and the
-messages a machine without Code_Aster gets are checked everywhere; the cantilever is analysed three ways and
-compared with its closed forms where Code_Aster, gmsh and build123d are all present.
+beside an installed `partcad`. The command files, the join between Code_Aster's nodes and gmsh's, the messages
+a machine without Code_Aster gets, the measurements in PartCAD's units -- the reaction summed once per held node,
+the frequencies lowest first and the lowest mode drawn -- every threshold's finding naming its `limit`, and each
+analysis's whole answer with the study faked (the summary a note, not a warning) are checked everywhere. Where
+Code_Aster, gmsh and build123d are all present, the cantilever is analysed three ways and its measurements are
+compared with its closed forms; and a bar held twice over at its root, loaded along a direction and weighed, has
+to come back held with exactly its load and its weight.
 
 To keep a study for inspection, set `PARTCAD_CODE_ASTER_STUDY` to an empty directory before the daemon
 starts.
