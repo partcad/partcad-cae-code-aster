@@ -10,6 +10,16 @@
 `convection:` cools them by the surrounding fluid against `ambient_temperature`
 (`ECHANGE`). Every other surface is insulated. `THER_LINEAIRE` solves it, in
 Celsius -- conduction and convection do not care where the zero is.
+
+What goes back beside the model is `findings` and `measurements`, under
+PartCAD's names and in its units --
+
+    peak_temperature   C   the highest temperature anywhere in the part
+    min_temperature    C   the lowest temperature anywhere in the part
+
+A part that states a `validation:` is judged by those (`peak_temperature <= 85`),
+and the `max_temperature` finding is only reported beside it. The range is also
+said in a one-line note, logged as INFO.
 """
 
 import os
@@ -52,6 +62,47 @@ def _analyse(path, request):
     aster.draw(path, mesh, aster.by_position({**answer, "t": temperature}, "t", mesh))
 
     hottest, coldest = max(temperature), min(temperature)
+    findings.extend(_verdict(hottest, request))
+    put_in = sum(float(record["heat"]) for record in heated_records)
+    return {
+        "success": True,
+        "findings": findings,
+        # What a part's 'validation:' reads. A PartCAD older than the one that
+        # reads it leaves it unread.
+        "measurements": _measurements(temperature),
+        # Said of every run, as a note rather than a warning, which PartCAD logs
+        # as INFO: a run that found nothing asks nothing of its reader.
+        "notes": [
+            "Temperature from %.4g C to %.4g C, %.4g W put in, over %d elements"
+            % (coldest, hottest, put_in, mesh.element_count)
+        ],
+    }
+
+
+def _measurements(temperature):
+    """The numbers of a run, by the names PartCAD reads them under ('partcad.cae.MEASUREMENTS').
+
+    `temperature` is the field at every node, in degrees Celsius, which is
+    PartCAD's unit and already this study's: every temperature the study is
+    handed -- a held face's, which PartCAD converts to Celsius however the part
+    wrote it, and `ambient_temperature` -- is in Celsius, and a conductivity
+    and a film coefficient are per degree, the same in either scale, so what
+    Code_Aster answers is in Celsius too and is not converted. A run with no
+    field measured nothing.
+    """
+    if not temperature:
+        return {}
+    return {"peak_temperature": float(max(temperature)), "min_temperature": float(min(temperature))}
+
+
+def _verdict(hottest, request):
+    """What the temperatures mean, as findings: the threshold the package configured.
+
+    The finding names the threshold that decided it, as `limit`: a part that
+    states a `validation:` has replaced it with a limit of its own, and PartCAD
+    does not fail it over this one.
+    """
+    findings = []
     limit = request.get("max_temperature")
     if limit is not None and hottest > float(limit):
         findings.append(
@@ -59,17 +110,10 @@ def _analyse(path, request):
                 "severity": WARNING,
                 "message": "The part reaches %.4g C, past the %.4g C it may." % (hottest, float(limit)),
                 "where": "hottest point",
+                "limit": "max_temperature",
             }
         )
-    put_in = sum(float(record["heat"]) for record in heated_records)
-    return {
-        "success": True,
-        "findings": findings,
-        "warnings": [
-            "Temperature from %.4g C to %.4g C, %.4g W put in, over %d elements"
-            % (coldest, hottest, put_in, mesh.element_count)
-        ],
-    }
+    return findings
 
 
 def _comm(request, held, held_records, heated, heated_records, cooled, cooled_records):
@@ -100,7 +144,9 @@ def _comm(request, held, held_records, heated, heated_records, cooled, cooled_re
         )
     return """
 model = AFFE_MODELE(MAILLAGE=mesh, AFFE=_F(TOUT="OUI", PHENOMENE="THERMIQUE", MODELISATION="3D"))
-material = DEFI_MATERIAU(THER=_F(LAMBDA=%.10g, RHO_CP=%.10g))
+# The conductivity alone: a steady state stores no heat, so the heat capacity
+# that a transient would need ('RHO_CP') would change nothing here.
+material = DEFI_MATERIAU(THER=_F(LAMBDA=%.10g))
 assigned = AFFE_MATERIAU(MAILLAGE=mesh, AFFE=_F(TOUT="OUI", MATER=material))
 conditions = AFFE_CHAR_THER(MODELE=model, %s)
 # A steady state is one instant, and THER_LINEAIRE asks for a list of them
@@ -116,7 +162,6 @@ result = THER_LINEAIRE(
 ANSWER = {"temperature": nodal(result.getField("TEMP", 1), ["TEMP"])}
 """ % (
         float(request.get("conductivity", 50.0)),
-        float(request.get("density", 7850)) * float(request.get("specific_heat", 490.0)),
         ", ".join(keywords),
     )
 

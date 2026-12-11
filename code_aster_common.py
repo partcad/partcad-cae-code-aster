@@ -187,7 +187,12 @@ def norm(vector):
 
 
 def nothing_covered(record):
-    """The finding for a condition whose port covers no surface of the part."""
+    """The finding for a condition whose port covers no surface of the part.
+
+    It names no `limit`, unlike a threshold's finding: it does not say a number
+    is too high but that the study was not the one the part asked for, so its
+    numbers cannot be trusted and a part's own `validation:` cannot replace it.
+    """
     return {
         "severity": WARNING,
         "message": (

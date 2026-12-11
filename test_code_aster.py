@@ -6,11 +6,14 @@
 """What can be checked about this package, with and without Code_Aster in the room.
 
 Without it: the command files each analysis writes, the join between Code_Aster's
-nodes and gmsh's, and that a machine with no Code_Aster is told what to do.
+nodes and gmsh's, that a machine with no Code_Aster is told what to do, the
+measurements in PartCAD's names and units, which findings name the `limit` a
+part's own validation replaces, and the shape of each analysis's answer with the
+study faked.
 
 With it -- in this package's image, or on a workstation with Code_Aster, gmsh and
-build123d -- the example cantilever is analysed three ways and compared with its
-closed forms.
+build123d -- the example cantilever is analysed three ways and its measurements
+compared with its closed forms, and the fixtures' reaction with what they hold.
 
 Run with `pytest` from this directory, beside an installed `partcad` (for the
 sandbox helpers the scripts import; see `conftest.py`).
@@ -124,17 +127,20 @@ def _here():
 needs_code_aster = pytest.mark.skipif(not _here(), reason="needs Code_Aster")
 
 
-def _cantilever(analysis):
+# The cantilever's two ends: a 100x10x10 mm bar along X, centred on the origin.
+ROOT = {"port": "root", "location": [[-50, 0, 0], [0, 0, 1], 0]}
+TIP = {"port": "tip", "location": [[50, 0, 0], [0, 0, 1], 0]}
+
+
+def _cantilever(analysis, **overrides):
     build123d = pytest.importorskip("build123d")
     pytest.importorskip("gmsh")
-    root = {"port": "root", "location": [[-50, 0, 0], [0, 0, 1], 0]}
-    tip = {"port": "tip", "location": [[50, 0, 0], [0, 0, 1], 0]}
     boundary = {
-        "fea": [dict(root, fix=True, load=0.0), dict(tip, fix=False, load=100.0)],
-        "dynamic": [dict(root, fix=True)],
+        "fea": [dict(ROOT, fix=True, load=0.0), dict(TIP, fix=False, load=100.0)],
+        "dynamic": [dict(ROOT, fix=True)],
         "thermal": [
-            dict(root, temperature=20.0, heat=None, convection=None),
-            dict(tip, temperature=None, heat=1.0, convection=None),
+            dict(ROOT, temperature=20.0, heat=None, convection=None),
+            dict(TIP, temperature=None, heat=1.0, convection=None),
         ],
     }[analysis]
     request = {
@@ -150,6 +156,7 @@ def _cantilever(analysis):
         "conductivity": 50.0,
         "modes": 2,
     }
+    request.update(overrides)
     assert support.prepare(request) == []
     return request
 
@@ -158,25 +165,82 @@ def _cantilever(analysis):
 def test_the_cantilever_deflects_as_a_beam(tmp_path):
     result = fea_code_aster.process(str(tmp_path / "c.glb"), _cantilever("fea"))
     assert result["success"], result.get("exception")
-    deflection = float(result["warnings"][0].split("peak displacement ")[1].split()[0])
+    assert "warnings" not in result
+    deflection = float(result["notes"][0].split("peak displacement ")[1].split()[0])
     assert deflection == pytest.approx(0.2016, rel=0.01)
+
+    measured = result["measurements"]
+    assert sorted(measured) == ["peak_displacement", "peak_von_mises", "reaction"]
+    # The summary says the same numbers, in the same units.
+    assert measured["peak_displacement"] == pytest.approx(deflection, rel=1e-3)
+    assert "%.4g MPa" % measured["peak_von_mises"] in result["notes"][0]
+    # About the 60 MPa a beam bends at its root under 100 N on 100 mm, M c / I;
+    # the held corners concentrate it, by as much as the mesh resolves.
+    assert measured["peak_von_mises"] == pytest.approx(60.0, rel=0.15)
+    # Weightless, the fixture holds the bar with exactly the 100 N it carries:
+    # equilibrium, whatever the mesh.
+    assert measured["reaction"] == pytest.approx(100.0, rel=1e-6)
+
+
+@needs_code_aster
+def test_the_fixtures_hold_the_load_and_the_weight_once(tmp_path):
+    """The reaction balances a load along its own direction plus the bar's weight -- each held node counted once.
+
+    The root is held twice over, by two ports on the same face, so every node
+    there is in both fixed groups: counted twice, the reaction would come back
+    double. A coarse mesh, since equilibrium does not care.
+    """
+    request = _cantilever(
+        "fea",
+        boundary=[
+            dict(ROOT, fix=True, load=0.0),
+            dict(ROOT, port="root-again", fix=True, load=0.0),
+            dict(TIP, fix=False, load=50.0, force=[30.0, 0.0, -40.0]),
+        ],
+        self_weight=True,
+        mesh_size=0.1,
+    )
+    result = fea_code_aster.process(str(tmp_path / "c.glb"), request)
+    assert result["success"], result.get("exception")
+    weight = 7850 * (0.1 * 0.01 * 0.01) * 9.81
+    assert result["measurements"]["reaction"] == pytest.approx(math.hypot(30.0, 40.0 + weight), rel=1e-6)
 
 
 @needs_code_aster
 def test_the_cantilever_rings_as_a_beam(tmp_path):
     result = dynamic_code_aster.process(str(tmp_path / "c.glb"), _cantilever("dynamic"))
     assert result["success"], result.get("exception")
-    first = float(result["warnings"][0].split("Natural frequencies ")[1].split(",")[0])
+    assert "warnings" not in result
+    first = float(result["notes"][0].split("Natural frequencies ")[1].split(",")[0])
     expected = 1.875104**2 / (2 * math.pi * 0.1**2) * math.sqrt(2.0e11 * 0.01**4 / 12 / (7850 * 1e-4))
     assert first == pytest.approx(expected, rel=0.01)
+
+    measured = result["measurements"]
+    assert sorted(measured) == ["first_frequency", "frequencies"]
+    # As many as were asked for, lowest first: the square section's two
+    # bending planes, a hair apart.
+    assert len(measured["frequencies"]) == 2
+    assert measured["frequencies"] == sorted(measured["frequencies"])
+    assert measured["first_frequency"] == measured["frequencies"][0]
+    assert measured["first_frequency"] == pytest.approx(expected, rel=0.01)
 
 
 @needs_code_aster
 def test_the_cantilever_warms_as_a_rod(tmp_path):
     result = thermal_code_aster.process(str(tmp_path / "c.glb"), _cantilever("thermal"))
     assert result["success"], result.get("exception")
-    hottest = float(result["warnings"][0].split(" C to ")[1].split(" C")[0])
+    assert "warnings" not in result
+    hottest = float(result["notes"][0].split(" C to ")[1].split(" C")[0])
     assert hottest == pytest.approx(40.0, rel=1e-3)
+
+    measured = result["measurements"]
+    assert sorted(measured) == ["min_temperature", "peak_temperature"]
+    # Celsius in, Celsius out: the coldest point is the root, held at 20 C,
+    # where the heat leaves; the tip is 20 K above it, 1 W through 100 mm of
+    # steel's conductivity.
+    assert measured["min_temperature"] == pytest.approx(20.0, abs=1e-6)
+    assert measured["peak_temperature"] == pytest.approx(40.0, rel=1e-3)
+    assert measured["min_temperature"] <= measured["peak_temperature"]
 
 
 # What the colours stand for
@@ -218,3 +282,196 @@ def test_a_yield_strength_of_nought_is_said_rather_than_divided_by():
     assert "not positive" in line
     # Nothing to scale the colours against: the run's own peak, not one colour.
     assert fea_code_aster._top({"yield_strength": 0, "scale_to_allowable": True}) is None
+
+
+# What a part's 'validation:' reads
+
+
+def test_the_fea_measurements_are_partcads_names_in_partcads_units():
+    """N, mm and MPa, as plain floats: the stress leaves the Pa the study works in, and the reaction is a magnitude."""
+    measured = fea_code_aster._measurements(numpy.float64(5.83e7), numpy.float32(0.1655), numpy.array([3.0, 0.0, -4.0]))
+    assert measured == {
+        "peak_von_mises": pytest.approx(58.3),
+        "peak_displacement": pytest.approx(0.1655),
+        "reaction": pytest.approx(5.0),
+    }
+    assert all(type(value) is float for value in measured.values())
+
+
+def test_the_fea_study_asks_for_the_reactions_and_the_nodes_each_fixture_holds():
+    comm = fea_code_aster._comm({"self_weight": False}, {"FIX0": [1], "FIX1": [2]}, {}, [])
+    assert 'FORCE=("REAC_NODA",)' in comm
+    assert '"reaction": nodal(result.getField("REAC_NODA", 1), ["DX", "DY", "DZ"])' in comm
+    assert "mesh.getNodesFromCells(name)] for name in ['FIX0', 'FIX1']" in comm
+
+
+# 'REAC_NODA' at five nodes, in Code_Aster's order: the four held ones carry
+# what holds the part, (-4, 0, 10) N between them. The fifth is held by nothing,
+# and what is written there is not the fixtures' to answer for.
+REAC_NODA = [[-0.5, 0.25, 1.5], [-1.5, -0.25, 6.5], [-1.5, 0.25, 6.5], [-0.5, -0.25, -4.5], [9.0, 9.0, 9.0]]
+
+
+def test_the_reaction_is_what_the_held_nodes_carry():
+    assert fea_code_aster._reaction(REAC_NODA, [[0, 1], [2, 3]]) == pytest.approx([-4.0, 0.0, 10.0])
+
+
+def test_a_node_two_fixtures_share_is_counted_once():
+    """Two ports close together reach some of the same nodes; the force at one is not held twice."""
+    assert fea_code_aster._reaction(REAC_NODA, [[0, 1, 2], [1, 2, 3]]) == pytest.approx([-4.0, 0.0, 10.0])
+    assert fea_code_aster._reaction(REAC_NODA, []) == [0.0, 0.0, 0.0]
+
+
+def test_the_frequencies_are_reported_lowest_first():
+    """Whatever order they came in: 'mode 1' is the lowest, and it is the first frequency."""
+    frequencies = dynamic_code_aster._lowest_first([4877.7, 813.27, numpy.float64(813.25)])
+    assert frequencies == [813.25, 813.27, 4877.7]
+    measured = dynamic_code_aster._measurements(frequencies)
+    assert measured == {"first_frequency": 813.25, "frequencies": [813.25, 813.27, 4877.7]}
+    assert all(type(value) is float for value in [measured["first_frequency"]] + measured["frequencies"])
+    # Found none, measured nothing -- rather than a first frequency of nought.
+    assert dynamic_code_aster._measurements([]) == {}
+
+
+def test_the_modal_study_draws_the_lowest_mode_whatever_its_place():
+    """The tail of the command file, run against modes stored out of order: the shape exported is the lowest's."""
+    comm = dynamic_code_aster._comm({}, {"FIX0": [1]}, 3)
+    tail = comm[comm.index("_found = ") :]
+
+    class Modes:
+        def getAccessParameters(self):
+            return {"FREQ": [4877.7, 813.25, 813.27], "NUME_ORDRE": [1, 2, 3]}
+
+        def getField(self, name, order):
+            return (name, order)
+
+    scope = {"modes": Modes(), "nodal": lambda field, components: field}
+    exec(tail, scope)
+    assert scope["ANSWER"]["first_mode"] == ("DEPL", 2)
+    assert scope["ANSWER"]["frequencies"] == [4877.7, 813.25, 813.27]
+
+
+def test_the_thermal_measurements_are_the_extremes_in_celsius():
+    measured = thermal_code_aster._measurements([20.0, numpy.float64(35.5), 40.0, 27.0])
+    assert measured == {"peak_temperature": 40.0, "min_temperature": 20.0}
+    assert all(type(value) is float for value in measured.values())
+    assert thermal_code_aster._measurements([]) == {}
+
+
+def test_a_steady_state_reads_no_heat_capacity():
+    """'specific_heat' and 'density' made a 'RHO_CP' only a transient reads: the study is the same without them."""
+    conditions = ({"TEMP0": [1]}, [{"temperature": 20.0}], {}, [], {}, [])
+    plain = thermal_code_aster._comm({}, *conditions)
+    assert "material = DEFI_MATERIAU(THER=_F(LAMBDA=50))" in plain
+    assert thermal_code_aster._comm({"specific_heat": 1.0e9, "density": 1.0}, *conditions) == plain
+
+
+# Which findings a part's own 'validation:' replaces
+
+
+@pytest.mark.parametrize(
+    "request_, peak_stress, peak_displacement, limit",
+    [
+        ({"yield_strength": 2.5e8}, 3.0e8, 0.1, "yield_strength"),
+        ({"yield_strength": 2.5e8, "safety_factor": 1.5}, 2.0e8, 0.1, "safety_factor"),
+        ({"max_displacement": 0.5}, 1.0e6, 0.6, "max_displacement"),
+    ],
+)
+def test_every_finding_of_a_stress_threshold_names_it(request_, peak_stress, peak_displacement, limit):
+    """What lets a part's own 'validation:' replace it: PartCAD does not fail a validated part over a 'limit'."""
+    findings = fea_code_aster._verdict(peak_stress, peak_displacement, request_)
+    assert [finding["limit"] for finding in findings] == [limit]
+
+
+def test_a_frequency_threshold_s_finding_names_it():
+    findings = dynamic_code_aster._verdict([80.0, 300.0], {"min_frequency": 100})
+    assert [finding["limit"] for finding in findings] == ["min_frequency"]
+    assert dynamic_code_aster._verdict([120.0], {"min_frequency": 100}) == []
+    assert dynamic_code_aster._verdict([80.0], {}) == []
+
+
+def test_a_temperature_threshold_s_finding_names_it():
+    findings = thermal_code_aster._verdict(90.0, {"max_temperature": 85})
+    assert [finding["limit"] for finding in findings] == ["max_temperature"]
+    assert thermal_code_aster._verdict(80.0, {"max_temperature": 85}) == []
+    assert thermal_code_aster._verdict(900.0, {}) == []
+
+
+def test_a_port_that_covers_nothing_names_no_limit():
+    """It says the study was not the one asked for, which no validation replaces."""
+    assert "limit" not in aster.nothing_covered({"port": "tip"})
+
+
+# What goes back, with the study faked: the shape of the answer without a solver
+
+
+@pytest.fixture
+def studied(monkeypatch):
+    """Code_Aster and gmsh replaced by what they would have answered; set `studied["answer"]` to it."""
+
+    class Mesh:
+        element_count = 12
+
+    answered = {}
+    monkeypatch.setattr(aster, "mesh_part", lambda request, groups, work, order: Mesh())
+    monkeypatch.setattr(aster, "run", lambda work, comm: answered["answer"])
+    monkeypatch.setattr(aster, "by_position", lambda answer, name, mesh: answer[name])
+    monkeypatch.setattr(aster, "draw", lambda *args, **kwargs: None)
+    return answered
+
+
+def _held(port="root"):
+    return {"port": port, "fix": True, "load": 0.0, "faces": [{"index": 0}]}
+
+
+def _nowhere():
+    """A fixture whose port covers no surface: a finding that the numbers cannot be trusted."""
+    return {"port": "nowhere", "fix": True, "load": 0.0, "faces": []}
+
+
+def test_fea_answers_with_measurements_and_a_note_beside_its_findings(studied):
+    studied["answer"] = {
+        "displacement": [[0.0, 0.0, 0.0], [0.0, 0.0, -6.0e-4]],
+        "von_mises": [[1.0e6], [2.0e8]],
+        "reaction": [[0.0, 0.0, 100.0], [0.0, 0.0, 0.0]],
+        "held": [[0]],
+    }
+    request = {
+        "boundary": [_held(), _nowhere(), {"port": "tip", "load": 100.0, "area": 100.0, "faces": [{"index": 1}]}],
+        "max_displacement": 0.5,
+    }
+    result = fea_code_aster.process("/nonexistent.glb", request)
+    assert result["success"], result.get("exception")
+    assert "warnings" not in result and result["notes"][0].startswith("Peak von Mises stress 200 MPa")
+    # Measured whether or not the thresholds found anything, which they did.
+    assert result["measurements"] == {
+        "peak_von_mises": pytest.approx(200.0),
+        "peak_displacement": pytest.approx(0.6),
+        "reaction": pytest.approx(100.0),
+    }
+    assert [finding.get("limit") for finding in result["findings"]] == [None, "safety_factor", "max_displacement"]
+
+
+def test_dynamic_answers_with_the_lowest_modes_asked_for_lowest_first(studied):
+    studied["answer"] = {"frequencies": [900.0, 300.0, 600.0], "first_mode": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]}
+    result = dynamic_code_aster.process("/nonexistent.glb", {"boundary": [_held()], "modes": 2, "min_frequency": 400})
+    assert result["success"], result.get("exception")
+    assert "warnings" not in result and result["notes"][0].startswith("Natural frequencies 300, 600 Hz")
+    assert result["measurements"] == {"first_frequency": 300.0, "frequencies": [300.0, 600.0]}
+    assert [finding.get("limit") for finding in result["findings"]] == ["min_frequency"]
+
+
+def test_thermal_answers_with_measurements_and_a_note_beside_its_findings(studied):
+    studied["answer"] = {"temperature": [[20.0], [40.0], [31.0]]}
+    request = {
+        "boundary": [
+            {"port": "root", "temperature": 20.0, "faces": [{"index": 0}]},
+            {"port": "tip", "heat": 1.0, "area": 100.0, "faces": [{"index": 1}]},
+            {"port": "nowhere", "convection": 10.0, "faces": []},
+        ],
+        "max_temperature": 35,
+    }
+    result = thermal_code_aster.process("/nonexistent.glb", request)
+    assert result["success"], result.get("exception")
+    assert "warnings" not in result and result["notes"][0].startswith("Temperature from 20 C to 40 C")
+    assert result["measurements"] == {"peak_temperature": 40.0, "min_temperature": 20.0}
+    assert [finding.get("limit") for finding in result["findings"]] == [None, "max_temperature"]
